@@ -13,16 +13,21 @@ workflows:
     scripts:
       - name: Install JavaScript dependencies
         script: |
+          cd "$CM_BUILD_DIR"
           corepack enable
           corepack prepare pnpm@10.34.9 --activate
           pnpm install --frozen-lockfile
       - name: Build Winter Watch web app
-        script: pnpm run build
+        script: |
+          cd "$CM_BUILD_DIR"
+          pnpm run build
       - name: Sync Capacitor iOS project
-        script: pnpm exec cap sync ios
+        script: |
+          cd "$CM_BUILD_DIR"
+          pnpm exec cap sync ios
       - name: Install CocoaPods dependencies
         script: |
-          cd ios/App
+          cd "$CM_BUILD_DIR/ios/App"
           pod install
       - name: Build for iOS Simulator
         script: |
@@ -60,21 +65,29 @@ workflows:
     scripts:
       - name: Install JavaScript dependencies
         script: |
+          cd "$CM_BUILD_DIR"
           corepack enable
           corepack prepare pnpm@10.34.9 --activate
           pnpm install --frozen-lockfile
       - name: Build Winter Watch web app
-        script: pnpm run build
+        script: |
+          cd "$CM_BUILD_DIR"
+          pnpm run build
       - name: Sync Capacitor iOS project
-        script: pnpm exec cap sync ios
+        script: |
+          cd "$CM_BUILD_DIR"
+          pnpm exec cap sync ios
       - name: Install CocoaPods dependencies
         script: |
-          cd ios/App
+          cd "$CM_BUILD_DIR/ios/App"
           pod install
       - name: Apply App Store provisioning profile
-        script: xcode-project use-profiles
+        script: |
+          cd "$CM_BUILD_DIR"
+          xcode-project use-profiles
       - name: Build signed IPA
         script: |
+          cd "$CM_BUILD_DIR"
           xcode-project build-ipa \
             --workspace "$CM_BUILD_DIR/$XCODE_WORKSPACE" \
             --scheme "$XCODE_SCHEME"
