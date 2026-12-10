@@ -1,0 +1,1004 @@
+import { useState, useEffect, useCallback, useRef } from "react";
+
+const DEFAULT_LOCATION: LocationChoice = {
+  name: "Wake Forest",
+  region: "Wake Forest, NC",
+  latitude: 35.9771,
+  longitude: -78.5097,
+};
+const FAVORITES_STORAGE_KEY = "winter-watch-favorite-locations";
+
+interface LocationChoice {
+  name: string;
+  region: string;
+  latitude: number;
+  longitude: number;
+}
+
+interface GeocodingResult {
+  id: number;
+  name: string;
+  admin1?: string;
+  latitude: number;
+  longitude: number;
+  country_code: string;
+}
+
+type PrecipType = "snow" | "ice" | "rain" | "mixed" | "none";
+
+interface HourPoint {
+  label: string;
+  temp: number;
+  precip: number;
+  type: PrecipType;
+  isPast: boolean;
+}
+
+type PrecipSelection = "rain" | "mixed" | "snow" | "ice" | "total";
+type ChartMode = "precipitation" | "intensity";
+type PrecipTotals = Record<PrecipSelection, number>;
+
+interface DayOption {
+  key: string;
+  label: string;
+}
+
+interface DayForecast {
+  key: string;
+  points: HourPoint[];
+  totals: PrecipTotals;
+  peakHour: string | null;
+}
+
+interface SnowData {
+  days: DayForecast[];
+  lastUpdated: Date;
+}
+
+const PRECIP_COLORS: Record<PrecipType, string> = {
+  snow:  "#60a5fa",
+  ice:   "#f472b6",
+  rain:  "#4ade80",
+  mixed: "#c084fc",
+  none:  "#1e3a5f",
+};
+
+const LEGEND_ITEMS: { type: PrecipType; label: string }[] = [
+  { type: "rain",  label: "Rain"  },
+  { type: "mixed", label: "Mixed" },
+  { type: "snow",  label: "Snow"  },
+  { type: "ice",   label: "Ice"   },
+];
+
+const PRECIP_SELECTIONS: { value: PrecipSelection; label: string }[] = [
+  { value: "rain", label: "Rain" },
+  { value: "mixed", label: "Mixed" },
+  { value: "snow", label: "Snow" },
+  { value: "ice", label: "Ice" },
+  { value: "total", label: "Total" },
+];
+
+function getDateKey(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+function dateFromKey(key: string): Date {
+  const [year, month, day] = key.split("-").map(Number);
+  return new Date(year, month - 1, day);
+}
+
+function getDayOptions(todayKey: string): DayOption[] {
+  return Array.from({ length: 8 }, (_, index) => {
+    const offset = index - 1;
+    const date = dateFromKey(todayKey);
+    date.setDate(date.getDate() + offset);
+    return {
+      key: getDateKey(date),
+      label: offset === -1
+        ? "Yesterday"
+        : offset === 0
+          ? "Today"
+          : date.toLocaleDateString(undefined, { weekday: "long" }),
+    };
+  });
+}
+
+function createDayForecast(key: string, points: HourPoint[]): DayForecast {
+  const totals: PrecipTotals = { rain: 0, mixed: 0, snow: 0, ice: 0, total: 0 };
+  for (const point of points) {
+    if (point.type === "none") continue;
+    totals[point.type] += point.precip;
+    totals.total += point.precip;
+  }
+  const peak = points
+    .filter((point) => !point.isPast && point.type === "snow" && point.precip > 0)
+    .sort((a, b) => b.precip - a.precip)[0];
+
+  return {
+    key,
+    points,
+    totals: {
+      rain: round1(totals.rain),
+      mixed: round1(totals.mixed),
+      snow: round1(totals.snow),
+      ice: round1(totals.ice),
+      total: round1(totals.total),
+    },
+    peakHour: peak?.label ?? null,
+  };
+}
+
+function getMetricStats(day: DayForecast | null, selection: PrecipSelection) {
+  let soFar = 0;
+  let stillToCome = 0;
+  if (day) {
+    for (const point of day.points) {
+      const matches = selection === "total"
+        ? point.type !== "none"
+        : point.type === selection;
+      if (!matches) continue;
+      if (point.isPast) soFar += point.precip;
+      else stillToCome += point.precip;
+    }
+  }
+  const total = round1(soFar + stillToCome);
+  return {
+    total,
+    soFar: round1(soFar),
+    stillToCome: round1(stillToCome),
+    totalLow: round1(Math.max(0, total * 0.85)),
+    totalHigh: round1(total * 1.15),
+  };
+}
+
+async function fetchSnowData(todayKey: string, latitude: number, longitude: number): Promise<SnowData> {
+  const url = new URL("https://api.open-meteo.com/v1/forecast");
+  url.searchParams.set("latitude", String(latitude));
+  url.searchParams.set("longitude", String(longitude));
+  url.searchParams.set("hourly", "snowfall,temperature_2m,precipitation,weather_code");
+  url.searchParams.set("temperature_unit", "fahrenheit");
+  url.searchParams.set("timezone", "auto");
+  url.searchParams.set("forecast_days", "7");
+  url.searchParams.set("past_days", "1");
+
+  const res = await fetch(url.toString());
+  if (!res.ok) throw new Error("Weather API failed");
+  const json = await res.json();
+
+  const times: string[]  = json.hourly?.time ?? [];
+  const snowCm: number[] = json.hourly?.snowfall ?? [];
+  const precipMm: number[] = json.hourly?.precipitation ?? [];
+  const temps: number[]  = json.hourly?.temperature_2m ?? [];
+  const codes: number[]  = json.hourly?.weather_code ?? [];
+
+  const now = new Date();
+  const dayKeys = new Set(getDayOptions(todayKey).map((day) => day.key));
+  const groupedPoints = new Map<string, HourPoint[]>();
+
+  for (let i = 0; i < times.length; i++) {
+    const key = times[i].slice(0, 10);
+    if (!dayKeys.has(key)) continue;
+    // Open-Meteo returns wall-clock timestamps in the requested timezone without an offset.
+    // Parse them as local time instead of letting Date treat them as UTC.
+    const time = parseApiLocalTime(times[i]);
+    const temp   = temps[i] ?? 32;
+    const type = wmoToPrecipType(codes[i] ?? 0, temp);
+    const inches = type === "snow"
+      ? cmToInches(snowCm[i] ?? 0)
+      : type === "none"
+        ? 0
+        : mmToInches(precipMm[i] ?? 0);
+    const isPast = time <= now;
+    const points = groupedPoints.get(key) ?? [];
+    points.push({ label: formatHour(time), temp, precip: inches, type, isPast });
+    groupedPoints.set(key, points);
+  }
+
+  const days = getDayOptions(todayKey).map((day) =>
+    createDayForecast(day.key, groupedPoints.get(day.key) ?? [])
+  );
+  return { days, lastUpdated: new Date() };
+}
+
+function wmoToPrecipType(code: number, temp: number): PrecipType {
+  if ([0,1,2,3].includes(code)) return "none";
+  if ([56, 57, 66, 67].includes(code)) return "ice";
+  if (code >= 71 && code <= 77)  return "snow";
+  if (code >= 85 && code <= 86)  return "snow";
+  if (code >= 51 && code <= 67)  return temp <= 32 ? "mixed" : "rain";
+  if (code >= 80 && code <= 82)  return temp <= 32 ? "mixed" : "rain";
+  return "none";
+}
+
+function cmToInches(cm: number)  { return cm * 0.393701; }
+function mmToInches(mm: number)  { return mm * 0.0393701; }
+function round1(n: number)       { return Math.round(n * 10) / 10; }
+function parseApiLocalTime(value: string): Date {
+  const [datePart, timePart = "00:00"] = value.split("T");
+  const [year, month, day] = datePart.split("-").map(Number);
+  const [hour, minute] = timePart.split(":").map(Number);
+  return new Date(year, month - 1, day, hour, minute);
+}
+
+function formatHour(d: Date)     { return d.toLocaleTimeString([], { hour: "numeric", hour12: true }); }
+function formatTime(d: Date)     { return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit", hour12: true }); }
+
+// ── Chart layout ─────────────────────────────────────────────────────────────
+const VW = 320, VH = 158;
+const LP = 56, RP = 34, TP = 10, BP = 28;
+const CW = VW - LP - RP;
+const CH = VH - TP - BP;
+const MAX_PRECIP = 0.7;
+
+function ptX(i: number, n: number) { return LP + (i / (n - 1)) * CW; }
+function tempY(t: number, min: number, max: number) {
+  return TP + (1 - (t - min) / (max - min)) * CH;
+}
+function precipY(p: number) {
+  // Zero precipitation sits on the bottom baseline; increasing amounts rise upward.
+  const normalized = Math.max(0, Math.min(p, MAX_PRECIP)) / MAX_PRECIP;
+  return TP + CH * (1 - normalized);
+}
+
+// Catmull-Rom control points for smooth bezier segments
+function catmullControlPoints(pts: {x:number; y:number}[], i: number) {
+  const p0 = pts[Math.max(0, i - 1)];
+  const p1 = pts[i];
+  const p2 = pts[i + 1];
+  const p3 = pts[Math.min(pts.length - 1, i + 2)];
+  // Keep each curve between its hourly endpoints so smoothing never creates
+  // exaggerated peaks or dips beyond the actual forecast values.
+  const lowY = Math.min(p1.y, p2.y);
+  const highY = Math.max(p1.y, p2.y);
+  const clampY = (value: number) => Math.max(lowY, Math.min(highY, value));
+  return {
+    cp1: {
+      x: p1.x + (p2.x - p0.x) / 6,
+      y: clampY(p1.y + (p2.y - p0.y) / 6),
+    },
+    cp2: {
+      x: p2.x - (p3.x - p1.x) / 6,
+      y: clampY(p2.y - (p3.y - p1.y) / 6),
+    },
+  };
+}
+
+function smoothPath(pts: {x:number; y:number}[]): string {
+  if (pts.length < 2) return "";
+  let d = `M ${f(pts[0].x)} ${f(pts[0].y)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const { cp1, cp2 } = catmullControlPoints(pts, i);
+    d += ` C ${f(cp1.x)} ${f(cp1.y)}, ${f(cp2.x)} ${f(cp2.y)}, ${f(pts[i+1].x)} ${f(pts[i+1].y)}`;
+  }
+  return d;
+}
+
+// Map Fahrenheit temperatures to a cool-to-warm color scale.
+function temperatureColor(temp: number): string {
+  const stops = [
+    { temp: 10, color: [59, 130, 246] },
+    { temp: 25, color: [34, 211, 238] },
+    { temp: 40, color: [45, 212, 191] },
+    { temp: 55, color: [250, 204, 21] },
+    { temp: 70, color: [251, 146, 60] },
+    { temp: 85, color: [239, 68, 68] },
+  ];
+  const bounded = Math.max(stops[0].temp, Math.min(stops[stops.length - 1].temp, temp));
+  const upperIndex = stops.findIndex((stop) => stop.temp >= bounded);
+  if (upperIndex <= 0) return `rgb(${stops[0].color.join(",")})`;
+  const lower = stops[upperIndex - 1];
+  const upper = stops[upperIndex];
+  const ratio = (bounded - lower.temp) / (upper.temp - lower.temp);
+  const rgb = lower.color.map((channel, index) => Math.round(channel + (upper.color[index] - channel) * ratio));
+  return `rgb(${rgb.join(",")})`;
+}
+
+function f(n: number) { return n.toFixed(2); }
+
+// ── Weather Chart ─────────────────────────────────────────────────────────────
+function WeatherChart({ points, mode }: { points: HourPoint[]; mode: ChartMode }) {
+  const n = points.length;
+  const hasGraphData = n >= 2;
+
+  // Fit the temperature axis to this selected day's forecast high and low.
+  // A little padding keeps the line away from the chart edges, even on mild days.
+  const dayLow = points.length ? Math.min(...points.map((point) => point.temp)) : 0;
+  const dayHigh = points.length ? Math.max(...points.map((point) => point.temp)) : 1;
+  const rawRange = Math.max(dayHigh - dayLow, 2);
+  const padding = Math.max(2, rawRange * 0.15);
+  const tempMin = Math.floor((dayLow - padding) / 2) * 2;
+  const tempMax = Math.ceil((dayHigh + padding) / 2) * 2;
+  const tempTicks = Array.from({ length: 5 }, (_, index) =>
+    tempMin + ((tempMax - tempMin) * index) / 4
+  );
+  const tempPts = hasGraphData
+    ? points.map((p, i) => ({ x: ptX(i, n), y: tempY(p.temp, tempMin, tempMax) }))
+    : [];
+  // Keep the precipitation curve a few pixels above the bottom axis so it
+  // never visually merges with the baseline, including at zero-valued endpoints.
+  const precipPts = hasGraphData
+    ? points.map((p, i) => ({ x: ptX(i, n), y: Math.max(TP, precipY(p.precip) - 2) }))
+    : [];
+  const noPrecipitationColor = "#d1d5db";
+  // Hourly precipitation amount (inches) determines the intensity tier.
+  // The tiers are fixed so different selected days remain comparable.
+  const intensityFor = (amount: number): { label: string } | null => {
+    if (amount <= 0) return null;
+    if (amount > 0.3) return { label: "Extreme" };
+    if (amount > 0.15) return { label: "Heavy" };
+    if (amount > 0.05) return { label: "Medium" };
+    return { label: "Light" };
+  };
+
+  const lastPastIdx = points.reduce((acc, p, i) => (p.isPast ? i : acc), -1);
+  const nowX = lastPastIdx >= 0 && lastPastIdx < n - 1
+    ? ptX(lastPastIdx + 0.5, n)
+    : -1;
+  const pastEndX = lastPastIdx >= 0
+    ? (nowX > LP ? nowX : LP + CW)
+    : LP;
+
+  const xAxisTicks = [0, 4, 8, 12, 16, 20].filter((i) => i < n);
+
+  return (
+    <svg className="hourly-weather-chart" viewBox={`0 0 ${VW} ${VH}`} width="100%" preserveAspectRatio="xMidYMid meet" style={{ overflow: "visible" }}>
+      <defs>
+        <clipPath id="chart-plot-clip">
+          <rect x={LP} y={TP} width={CW} height={CH} />
+        </clipPath>
+        <pattern id="no-graph-hatch" patternUnits="userSpaceOnUse" width="10" height="10" patternTransform="rotate(45)">
+          <line vectorEffect="non-scaling-stroke" x1="0" y1="0" x2="0" y2="10" stroke="#9ca3af" strokeWidth="2" opacity="0.42" />
+        </pattern>
+      </defs>
+
+      {/* Shade the historical chart area without changing either line color */}
+      {pastEndX > LP && (
+        <rect x={LP} y={TP} width={pastEndX - LP} height={CH}
+          fill="#94a3b8" opacity="0.18" />
+      )}
+
+      {/* Horizontal grid lines */}
+      {tempTicks.map((t) => (
+        <line vectorEffect="non-scaling-stroke" key={t} x1={LP} y1={tempY(t, tempMin, tempMax)} x2={LP + CW} y2={tempY(t, tempMin, tempMax)}
+          stroke="#1e3a5f" strokeWidth="0.75" strokeDasharray="4,4" />
+      ))}
+
+      {/* "Now" divider */}
+      {nowX > 0 && (
+        <>
+          <line vectorEffect="non-scaling-stroke" x1={nowX} y1={TP - 4} x2={nowX} y2={TP + CH + 4}
+            stroke="#cbd5e1" strokeWidth="0.8" strokeDasharray="3,3" opacity="0.35" />
+          <text x={nowX + 3} y={TP + 8} fontSize="6.5" fill="#94a3b8" opacity="0.9">Now</text>
+        </>
+      )}
+
+      {/* Precipitation line or hourly intensity bars */}
+      {mode === "precipitation" && hasGraphData && points.map((p, i) => {
+        if (i === n - 1) return null;
+        const next = points[i + 1];
+        const segmentType: PrecipType = p.precip > 0 ? p.type : next.precip > 0 ? next.type : "none";
+        const { cp1, cp2 } = catmullControlPoints(precipPts, i);
+        const segPath = `M ${f(precipPts[i].x)} ${f(precipPts[i].y)} C ${f(cp1.x)} ${f(cp1.y)}, ${f(cp2.x)} ${f(cp2.y)}, ${f(precipPts[i+1].x)} ${f(precipPts[i+1].y)}`;
+        const baseline = TP + CH;
+        const areaPath = `${segPath} L ${f(precipPts[i + 1].x)} ${f(baseline)} L ${f(precipPts[i].x)} ${f(baseline)} Z`;
+        if (p.precip <= 0 && next.precip <= 0) {
+          return <path vectorEffect="non-scaling-stroke" key={`pr-dry-${i}`} d={segPath} fill="none"
+            stroke={noPrecipitationColor} strokeWidth="2.4" strokeLinecap="round" clipPath="url(#chart-plot-clip)" />;
+        }
+        return (
+          <g key={`pr-${i}`} clipPath="url(#chart-plot-clip)">
+            <path d={areaPath} fill={PRECIP_COLORS[segmentType]} opacity="0.16" />
+            <path vectorEffect="non-scaling-stroke" d={segPath} fill="none"
+              stroke={PRECIP_COLORS[segmentType]}
+              strokeWidth="2.4" strokeLinecap="round" />
+          </g>
+        );
+      })}
+      {mode === "intensity" && hasGraphData && <g clipPath="url(#chart-plot-clip)">
+        {points.map((point, i) => {
+        const intensity = intensityFor(point.precip);
+        if (!intensity) return null;
+        // Scale bar height continuously with hourly precipitation amount.
+        // The label tiers remain separate so the graph keeps its Light–Extreme guide.
+        const barHeight = Math.max(2, CH * Math.min(point.precip / 0.4, 1));
+        const hourlySpacing = CW / (n - 1);
+        const barWidth = Math.min(8, hourlySpacing * 0.68);
+        // Keep every hour equally spaced while leaving half a bar-width at each edge.
+        const barCenterX = LP + barWidth / 2
+          + (i / (n - 1)) * (CW - barWidth);
+        return <rect key={`intensity-${i}`}
+          x={barCenterX - barWidth / 2} y={TP + CH - barHeight}
+          width={barWidth} height={barHeight} rx="1.2"
+          fill={PRECIP_COLORS[point.type]} opacity="0.95" />;
+        })}
+      </g>}
+      {mode === "intensity" && hasGraphData && points.every((point) => point.precip <= 0) && (
+        <text x={LP + CW / 2} y={TP + CH / 2}
+          textAnchor="middle" dominantBaseline="middle"
+          fontSize="10" fontWeight="600" fill="#cbd5e1">
+          No precipitation expected
+        </text>
+      )}
+      {mode === "intensity" && ["Extreme", "Heavy", "Medium", "Light"].map((label, index) => {
+        const y = TP + (index * CH / 4) + 2.5;
+        return <text key={label} x={LP - 5} y={y} textAnchor="end"
+          fontSize="6.5" fill="#cbd5e1" opacity="0.9">{label}</text>;
+      })}
+
+      {/* Temperature — dark halo plus per-segment cool-to-warm colors.
+          The halo keeps this line distinct where it crosses precipitation. */}
+      {mode === "precipitation" && hasGraphData && <path vectorEffect="non-scaling-stroke" d={smoothPath(tempPts)}
+        fill="none" stroke="#071426" strokeWidth="5" strokeLinejoin="round" strokeLinecap="round" opacity="0.95" />}
+      {mode === "precipitation" && hasGraphData && points.map((point, i) => {
+        if (i === n - 1) return null;
+        const { cp1, cp2 } = catmullControlPoints(tempPts, i);
+        const segmentPath = `M ${f(tempPts[i].x)} ${f(tempPts[i].y)} C ${f(cp1.x)} ${f(cp1.y)}, ${f(cp2.x)} ${f(cp2.y)}, ${f(tempPts[i + 1].x)} ${f(tempPts[i + 1].y)}`;
+        return <path vectorEffect="non-scaling-stroke" key={`temp-${i}`} d={segmentPath} fill="none"
+          stroke={temperatureColor((point.temp + points[i + 1].temp) / 2)}
+          strokeWidth="2.8" strokeLinejoin="round" strokeLinecap="round" />;
+      })}
+
+      {/* Left Y axis — temperature */}
+      {mode === "precipitation" && tempTicks.map((t) => (
+        <text key={`tl-${t}`} x={LP - 4} y={tempY(t, tempMin, tempMax) + 2.5}
+          textAnchor="end" fontSize="7" fill="#bae6fd" opacity="0.9">{Math.round(t)}°</text>
+      ))}
+
+      {/* Right Y axis — precipitation */}
+      {mode === "precipitation" && [0, 0.3, 0.6].map((p) => (
+        <text key={`pr-${p}`} x={LP + CW + 4} y={precipY(p) + 2.5}
+          textAnchor="start" fontSize="7" fill="#60a5fa" opacity="0.7">{p}"</text>
+      ))}
+
+      {/* X axis labels */}
+      {hasGraphData && xAxisTicks.map((i) => (
+        <text key={`xl-${i}`} x={f(ptX(i, n))} y={VH - 4}
+          textAnchor="middle" fontSize="7" fill="#64748b">{points[i].label}</text>
+      ))}
+
+      {!hasGraphData && (
+        <>
+          <rect x={LP} y={TP} width={CW} height={CH} fill="#64748b" opacity="0.18" />
+          <rect x={LP} y={TP} width={CW} height={CH} fill="url(#no-graph-hatch)" />
+          <text x={LP + CW / 2} y={TP + CH / 2} textAnchor="middle" dominantBaseline="middle"
+            fontSize="10" fontWeight="700" fill="#e2e8f0" stroke="#0b1628" strokeWidth="2.5" paintOrder="stroke">
+            No Graph Data Available
+          </text>
+        </>
+      )}
+
+      {/* Axes */}
+      <line vectorEffect="non-scaling-stroke" x1={LP} y1={TP} x2={LP} y2={TP + CH} stroke="#94a3b8" strokeWidth="1" />
+      <line vectorEffect="non-scaling-stroke" x1={LP + CW} y1={TP} x2={LP + CW} y2={TP + CH} stroke="#94a3b8" strokeWidth="1" />
+      {/* Navy bottom edge completes the chart outline; dry hours use the separate grey line above it. */}
+      <line vectorEffect="non-scaling-stroke" x1={LP} y1={TP + CH} x2={LP + CW} y2={TP + CH} stroke="#94a3b8" strokeWidth="1" />
+      <line vectorEffect="non-scaling-stroke" x1={LP} y1={TP} x2={LP + CW} y2={TP} stroke="#94a3b8" strokeWidth="1" />
+    </svg>
+  );
+}
+
+// ── App ───────────────────────────────────────────────────────────────────────
+export default function App() {
+  const [data, setData] = useState<SnowData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [todayKey, setTodayKey] = useState(() => getDateKey(new Date()));
+  const [selectedDayKey, setSelectedDayKey] = useState(() => getDateKey(new Date()));
+  const [precipSelection, setPrecipSelection] = useState<PrecipSelection>("total");
+  const [chartMode, setChartMode] = useState<ChartMode>("precipitation");
+  const [location, setLocation] = useState<LocationChoice>(DEFAULT_LOCATION);
+  const [favorites, setFavorites] = useState<LocationChoice[]>(() => {
+    try {
+      const saved = localStorage.getItem(FAVORITES_STORAGE_KEY);
+      return saved ? JSON.parse(saved) as LocationChoice[] : [];
+    } catch {
+      return [];
+    }
+  });
+  const [searchText, setSearchText] = useState("");
+  const [searchResults, setSearchResults] = useState<LocationChoice[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [locationStatus, setLocationStatus] = useState("Using default location");
+  const [isCurrentLocation, setIsCurrentLocation] = useState(false);
+  const locationSelectionRef = useRef(0);
+  const requestIdRef = useRef(0);
+
+  const dayOptions = getDayOptions(todayKey);
+  const selectedDay = data?.days.find((day) => day.key === selectedDayKey) ?? null;
+  const metrics = getMetricStats(selectedDay, precipSelection);
+  const isTodaySelected = selectedDayKey === todayKey;
+  const yesterdayDate = dateFromKey(todayKey);
+  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+  const isYesterdaySelected = selectedDayKey === getDateKey(yesterdayDate);
+  const metricName = precipSelection === "total"
+    ? "Precipitation"
+    : PRECIP_SELECTIONS.find((option) => option.value === precipSelection)?.label ?? "Snow";
+
+  const load = useCallback(async (showLoading = true) => {
+    const requestId = ++requestIdRef.current;
+    if (showLoading) setLoading(true);
+    try {
+      const nextData = await fetchSnowData(todayKey, location.latitude, location.longitude);
+      if (requestId !== requestIdRef.current) return;
+      setData(nextData);
+      setError(null);
+    } catch {
+      if (requestId === requestIdRef.current) {
+        setError("Data unavailable – showing the last successful update");
+      }
+    } finally {
+      if (requestId === requestIdRef.current && showLoading) setLoading(false);
+    }
+  }, [todayKey, location]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(favorites));
+    } catch {
+      // Favorites remain usable for this session if browser storage is unavailable.
+    }
+  }, [favorites]);
+
+  useEffect(() => {
+    if (!navigator.geolocation) {
+      setLocationStatus("Location access is unavailable in this browser");
+      return;
+    }
+    const locationRequestId = ++locationSelectionRef.current;
+    navigator.geolocation.getCurrentPosition(
+      async (position) => {
+        const latitude = position.coords.latitude;
+        const longitude = position.coords.longitude;
+        setIsCurrentLocation(true);
+        setLocation({ name: "Finding nearby town…", region: "", latitude, longitude });
+        setLocationStatus("Using your current location");
+
+        // Reverse-geocode the GPS coordinates to the nearest named populated place.
+        // Nominatim's city-level zoom returns a town/city rather than a street address.
+        try {
+          const reverseUrl = new URL("https://nominatim.openstreetmap.org/reverse");
+          reverseUrl.searchParams.set("format", "jsonv2");
+          reverseUrl.searchParams.set("lat", String(latitude));
+          reverseUrl.searchParams.set("lon", String(longitude));
+          reverseUrl.searchParams.set("zoom", "10");
+          reverseUrl.searchParams.set("addressdetails", "1");
+          const response = await fetch(reverseUrl.toString(), {
+            headers: { Accept: "application/json" },
+          });
+          if (!response.ok) throw new Error("Reverse geocoding failed");
+          const result = await response.json();
+          const address = result.address ?? {};
+          const townName =
+            address.town ||
+            address.village ||
+            address.city ||
+            address.municipality ||
+            address.hamlet ||
+            address.suburb ||
+            address.city_district ||
+            result.name;
+          if (townName && locationSelectionRef.current === locationRequestId) {
+            setLocation((current) => ({ ...current, name: townName }));
+          } else if (locationSelectionRef.current === locationRequestId) {
+            setLocation((current) => ({ ...current, name: "your area" }));
+          }
+        } catch {
+          // Keep a useful generic label if reverse geocoding is unavailable.
+          if (locationSelectionRef.current === locationRequestId) {
+            setLocation((current) => ({ ...current, name: "your area" }));
+          }
+        }
+      },
+      () => setLocationStatus("Location permission not granted · choose a place below"),
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 },
+    );
+  }, []);
+
+  useEffect(() => {
+    const query = searchText.trim();
+    if (!query) {
+      setSearchResults([]);
+      setSearchError(null);
+      setSearching(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = window.setTimeout(async () => {
+      setSearching(true);
+      setSearchError(null);
+      try {
+        const url = new URL("https://geocoding-api.open-meteo.com/v1/search");
+        url.searchParams.set("name", query);
+        url.searchParams.set("count", "10");
+        url.searchParams.set("language", "en");
+        url.searchParams.set("format", "json");
+        url.searchParams.set("countryCode", "US");
+        const response = await fetch(url.toString(), { signal: controller.signal });
+        if (!response.ok) throw new Error("Location search failed");
+        const json = await response.json();
+        const results: LocationChoice[] = (json.results ?? [])
+          .filter((item: GeocodingResult) => item.country_code === "US")
+          .map((item: GeocodingResult) => ({
+            name: item.name,
+            region: item.admin1 ?? "United States",
+            latitude: item.latitude,
+            longitude: item.longitude,
+          }));
+        setSearchResults(results);
+        setSearchError(results.length === 0 ? "No U.S. locations found. Try a city or ZIP code." : null);
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") return;
+        setSearchError("Could not search locations. Please try again.");
+      } finally {
+        if (!controller.signal.aborted) setSearching(false);
+      }
+    }, 250);
+
+    return () => {
+      window.clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [searchText]);
+
+  const chooseLocation = (nextLocation: LocationChoice) => {
+    locationSelectionRef.current += 1;
+    setIsCurrentLocation(false);
+    setLocation(nextLocation);
+    setSearchResults([]);
+    setSearchText("");
+    setLocationStatus("Forecast location selected");
+    setSelectedDayKey(getDateKey(new Date()));
+  };
+
+  const isFavorite = favorites.some((item) =>
+    item.latitude === location.latitude && item.longitude === location.longitude
+  );
+  const toggleFavorite = () => {
+    setFavorites((current) => isFavorite
+      ? current.filter((item) => item.latitude !== location.latitude || item.longitude !== location.longitude)
+      : [...current, location]);
+  };
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const nextTodayKey = getDateKey(new Date());
+      if (nextTodayKey === todayKey) return;
+      setTodayKey(nextTodayKey);
+      setSelectedDayKey((current) => current === todayKey ? nextTodayKey : current);
+    }, 60 * 1000);
+    return () => clearInterval(interval);
+  }, [todayKey]);
+
+  useEffect(() => {
+    void load();
+    const interval = setInterval(() => void load(false), 5 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [load]);
+
+  return (
+    <div className="min-h-screen w-full flex flex-col items-center px-4 py-10 mx-auto max-w-md md:max-w-4xl lg:max-w-5xl">
+
+      {/* Header */}
+      <div className="w-full mb-7 text-center">
+        <div className="inline-flex flex-col items-center gap-1 rounded-2xl px-6 py-4"
+          style={{ background: "rgba(8,18,38,0.72)", backdropFilter: "blur(10px)", border: "1px solid rgba(255,255,255,0.22)" }}>
+          <div className="flex items-center gap-2.5 mb-0.5">
+            <img
+              src="/winter-watch-logo-transparent.png"
+              alt=""
+              width={40}
+              height={40}
+              className="object-contain"
+              style={{ borderRadius: "10px", clipPath: "inset(0 round 10px)" }}
+              aria-hidden="true"
+            />
+            <h1 className="text-2xl font-bold tracking-tight text-white">Winter Watch</h1>
+          </div>
+          <p className="text-sm" style={{ color: "#93c5fd" }}>
+            {isCurrentLocation ? `Your Location · ${location.name}` : `${location.name} · ${location.region}`}
+          </p>
+          <p className="mt-1 text-[10px] text-slate-400">{locationStatus}</p>
+        </div>
+      </div>
+
+      {/* Location search and favorites */}
+      <div className="w-full rounded-2xl border border-white/22 p-4 mb-5"
+        style={{ background: "rgba(10,22,44,0.88)" }}>
+        <div>
+          <input
+            type="search"
+            value={searchText}
+            onChange={(event) => setSearchText(event.target.value)}
+            placeholder="Search any U.S. city or ZIP code"
+            aria-label="Search U.S. locations"
+            aria-busy={searching}
+            className="w-full min-w-0 rounded-lg border border-white/27 bg-white/[0.06] px-3 py-2 text-sm text-white placeholder:text-slate-400 outline-none focus:border-blue-300"
+          />
+          {searching && <p className="mt-1.5 text-[10px] text-slate-400">Searching…</p>}
+        </div>
+        {searchError && <p className="mt-2 text-xs text-amber-200">{searchError}</p>}
+        {searchResults.length > 0 && (
+          <div className="mt-2 space-y-1">
+            {searchResults.map((result, index) => (
+              <button key={`${result.name}-${result.region}-${index}`} type="button"
+                onClick={() => chooseLocation(result)}
+                className="w-full rounded-lg px-3 py-2 text-left text-sm text-white hover:bg-white/10">
+                <span className="font-medium">{result.name}</span>
+                <span className="ml-2 text-xs text-slate-400">{result.region}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="mt-3 flex items-center justify-between gap-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-slate-400">Favorites</p>
+          <button type="button" onClick={toggleFavorite}
+            className="text-xs font-semibold text-blue-200 hover:text-white">
+            {isFavorite ? "★ Remove favorite" : "☆ Save location"}
+          </button>
+        </div>
+        {favorites.length > 0 ? (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {favorites.map((favorite, index) => (
+              <div key={`${favorite.latitude}-${favorite.longitude}-${index}`} className="flex items-center rounded-lg border border-white/22 bg-white/[0.05]">
+                <button type="button" onClick={() => chooseLocation(favorite)}
+                  className="px-2.5 py-1.5 text-xs text-slate-100 hover:text-white">
+                  ★ {favorite.name}, {favorite.region}
+                </button>
+                <button type="button" aria-label={`Remove ${favorite.name} from favorites`}
+                  onClick={() => setFavorites((current) => current.filter((item) =>
+                    item.latitude !== favorite.latitude || item.longitude !== favorite.longitude
+                  ))}
+                  className="px-2 py-1.5 text-xs text-slate-400 hover:text-red-300">×</button>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-xs text-slate-500">Save a location to quickly return to it later.</p>
+        )}
+      </div>
+
+      {/* Stats card */}
+      <div className="w-full rounded-2xl border border-border p-6 mb-5 shadow-lg"
+        style={{ background: "rgba(10,22,44,0.88)", backdropFilter: "blur(8px)" }}>
+        {error && !data ? (
+          <div className="flex flex-col items-center gap-2 py-4 text-center">
+            <AlertIcon />
+            <p className="text-destructive text-sm font-medium">{error}</p>
+          </div>
+        ) : loading && !data ? (
+          <div className="flex flex-col items-center gap-3 py-6">
+            <Spinner />
+            <p className="text-muted-foreground text-sm">Fetching snow data…</p>
+          </div>
+        ) : data ? (
+          <div className="space-y-4">
+            {error && (
+              <p className="text-xs text-amber-200/80 text-center">{error}</p>
+            )}
+
+            <div className="space-y-3">
+              <div>
+                <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Day
+                </p>
+                <div className="grid grid-cols-4 gap-1.5" role="group" aria-label="Choose forecast day">
+                  {dayOptions.map(({ key, label }) => {
+                    const selected = selectedDayKey === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setSelectedDayKey(key)}
+                        className={`min-w-0 rounded-lg border px-1 py-2 text-[10px] font-semibold leading-tight transition-colors ${
+                          selected
+                            ? "border-blue-300/70 bg-blue-400/25 text-white"
+                            : "border-white/22 bg-white/[0.04] text-muted-foreground hover:text-white"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Precipitation type
+                </p>
+                <div className="grid grid-cols-5 gap-1.5" role="group" aria-label="Choose precipitation type">
+                  {PRECIP_SELECTIONS.map(({ value, label }) => {
+                    const selected = precipSelection === value;
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => setPrecipSelection(value)}
+                        className={`rounded-lg border px-1 py-2 text-[10px] font-semibold transition-colors ${
+                          selected
+                            ? "border-blue-300/70 bg-blue-400/25 text-white"
+                            : "border-white/22 bg-white/[0.04] text-muted-foreground hover:text-white"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {isTodaySelected && (
+              <>
+                <StatRow label={`${metricName} so far`} value={metrics.soFar} />
+                <div className="h-px bg-border" />
+                <StatRow label={`${metricName} to come`} value={metrics.stillToCome} />
+                <div className="h-px bg-border" />
+              </>
+            )}
+
+            <div className="flex items-baseline justify-between">
+              <span className="text-muted-foreground text-sm font-medium">
+                {isYesterdaySelected ? "Total" : "Total expected"}
+              </span>
+              <span className="text-3xl font-bold text-primary tabular-nums">
+                {metrics.total === 0
+                  ? "0"
+                  : isYesterdaySelected || (isTodaySelected && metrics.stillToCome === 0) || metrics.totalLow === metrics.totalHigh
+                    ? metrics.total.toFixed(1)
+                    : `${metrics.totalLow}–${metrics.totalHigh}`}
+                <span className="text-base font-normal text-muted-foreground ml-1">in</span>
+              </span>
+            </div>
+
+            {selectedDay?.peakHour && (
+              <div className="rounded-xl px-4 py-2.5 flex items-center justify-between"
+                style={{ background: "rgba(30,58,95,0.55)" }}>
+                <span className="text-xs text-muted-foreground">Peak snow time</span>
+                <span className="text-xs font-semibold">{selectedDay.peakHour}</span>
+              </div>
+            )}
+
+            {/* Selected-day hourly chart, with a totals-only fallback */}
+            {selectedDay && selectedDay.points.length >= 2 ? (
+              <div className="mt-1 mx-auto w-full max-w-4xl">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-xs text-muted-foreground">Hour-by-hour</p>
+                  <div className="inline-flex rounded-lg border border-white/22 bg-white/[0.04] p-0.5" role="group" aria-label="Graph display">
+                    {(["precipitation", "intensity"] as const).map((mode) => (
+                      <button key={mode} type="button" aria-pressed={chartMode === mode}
+                        onClick={() => setChartMode(mode)}
+                        className={`rounded-md px-2.5 py-1 text-[10px] font-semibold capitalize transition-colors ${
+                          chartMode === mode ? "bg-blue-400/25 text-white" : "text-muted-foreground hover:text-white"
+                        }`}>
+                        {mode}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="hidden sm:flex items-center gap-3">
+                    {chartMode === "precipitation" && (
+                      <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                        <span className="inline-block w-5 h-[3px] rounded-full" style={{ background: "linear-gradient(90deg, #3b82f6, #22d3ee, #2dd4bf, #facc15, #fb923c, #ef4444)", boxShadow: "0 0 0 1px rgba(7,20,38,0.9)" }} />
+                        Temp
+                      </span>
+                    )}
+                    <span className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                      <span className="inline-block w-4 h-[3px] rounded-full" style={{ background: "linear-gradient(90deg, #4ade80 0 25%, #c084fc 25% 50%, #60a5fa 50% 75%, #f472b6 75%)" }} />
+                      Precip
+                    </span>
+                  </div>
+                </div>
+
+                <WeatherChart points={selectedDay?.points ?? []} mode={chartMode} />
+
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+                    {LEGEND_ITEMS.map(({ type, label }) => (
+                      <div key={type} className="flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ background: PRECIP_COLORS[type] }} />
+                        <span className="text-[10px] text-muted-foreground">{label}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <p className="text-[10px] whitespace-nowrap" style={{ color: "#cbd5e1" }}>
+                    Updated {formatTime(data.lastUpdated)}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <PrecipitationTotals day={selectedDay} />
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Check Again */}
+      <button onClick={() => void load()} disabled={loading}
+        className="w-full py-4 rounded-2xl font-bold text-base tracking-wide transition-all active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed hover:brightness-110 mb-4 shadow-md"
+        style={{ background: "hsl(210 82% 58%)", color: "hsl(220 30% 7%)" }}>
+        {loading ? (
+          <span className="flex items-center justify-center gap-2"><Spinner small />Checking…</span>
+        ) : "Check Again"}
+      </button>
+
+      <p className="w-full px-1 text-xs text-muted-foreground text-center">
+        Updates automatically every 5 minutes
+      </p>
+    </div>
+  );
+}
+
+// ── Sub-components ────────────────────────────────────────────────────────────
+function StatRow({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="flex items-baseline justify-between">
+      <span className="text-muted-foreground text-sm font-medium">{label}</span>
+      <span className="text-3xl font-bold tabular-nums">
+        {value === 0 ? "0" : value.toFixed(1)}
+        <span className="text-base font-normal text-muted-foreground ml-1">in</span>
+      </span>
+    </div>
+  );
+}
+
+function PrecipitationTotals({ day }: { day: DayForecast | null }) {
+  const categories = [
+    { type: "snow", label: "Snow" },
+    { type: "mixed", label: "Mixed" },
+    { type: "ice", label: "Ice" },
+    { type: "rain", label: "Rain" },
+  ] as const;
+
+  return (
+    <div className="mt-1 rounded-xl border border-white/22 bg-white/[0.03] p-3">
+      <p className="mb-2 text-xs font-medium text-muted-foreground">
+        Hourly graph unavailable · daily totals
+      </p>
+      {day && day.points.length > 0 ? (
+        <div className="grid grid-cols-2 gap-x-4 gap-y-2">
+          {categories.map(({ type, label }) => (
+            <div key={type} className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <span className="h-2 w-2 rounded-full" style={{ background: PRECIP_COLORS[type] }} />
+                {label}
+              </span>
+              <span className="text-xs font-semibold tabular-nums">
+                {day.totals[type].toFixed(1)} in
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <p className="text-xs text-muted-foreground">No daily totals are available for this date.</p>
+      )}
+    </div>
+  );
+}
+
+function Spinner({ small }: { small?: boolean }) {
+  return (
+    <svg className={`animate-spin ${small ? "w-4 h-4" : "w-6 h-6 text-primary"}`} fill="none" viewBox="0 0 24 24">
+      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
+      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z" />
+    </svg>
+  );
+}
+
+function AlertIcon() {
+  return (
+    <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24"
+      fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"
+      className="text-destructive">
+      <circle cx="12" cy="12" r="10" />
+      <line vectorEffect="non-scaling-stroke" x1="12" x2="12" y1="8" y2="12" />
+      <line vectorEffect="non-scaling-stroke" x1="12" x2="12.01" y1="16" y2="16" />
+    </svg>
+  );
+}

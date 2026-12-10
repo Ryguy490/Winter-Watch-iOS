@@ -1,0 +1,35 @@
+PODS:
+  - Capacitor (7.6.11):
+    - CapacitorCordova
+  - CapacitorCordova (7.6.11)
+  - CapacitorGeolocation (7.1.8):
+    - Capacitor
+    - IONGeolocationLib (= 1.0.1)
+  - IONGeolocationLib (1.0.1)
+
+DEPENDENCIES:
+  - "Capacitor (from `../../node_modules/.pnpm/@capacitor+ios@7.6.11_@capacitor+core@7.6.11/node_modules/@capacitor/ios`)"
+  - "CapacitorCordova (from `../../node_modules/.pnpm/@capacitor+ios@7.6.11_@capacitor+core@7.6.11/node_modules/@capacitor/ios`)"
+  - "CapacitorGeolocation (from `../../node_modules/.pnpm/@capacitor+geolocation@7.1.8_@capacitor+core@7.6.11/node_modules/@capacitor/geolocation`)"
+
+SPEC REPOS:
+  trunk:
+    - IONGeolocationLib
+
+EXTERNAL SOURCES:
+  Capacitor:
+    :path: "../../node_modules/.pnpm/@capacitor+ios@7.6.11_@capacitor+core@7.6.11/node_modules/@capacitor/ios"
+  CapacitorCordova:
+    :path: "../../node_modules/.pnpm/@capacitor+ios@7.6.11_@capacitor+core@7.6.11/node_modules/@capacitor/ios"
+  CapacitorGeolocation:
+    :path: "../../node_modules/.pnpm/@capacitor+geolocation@7.1.8_@capacitor+core@7.6.11/node_modules/@capacitor/geolocation"
+
+SPEC CHECKSUMS:
+  Capacitor: c9e5351be957c92c9419427dd64c3b16bc154e5b
+  CapacitorCordova: 80bf3c6082e7a03b1dbbef63ffe2b33534a07581
+  CapacitorGeolocation: de4b0ccf90140528184e31676dd5e3a328eb589a
+  IONGeolocationLib: 20f9d0248a0b5264511fb57a37e25dd2badf797a
+
+PODFILE CHECKSUM: 16cda6b07f115ab29c0da972b9ba40a3b87b2295
+
+COCOAPODS: 1.17.0
