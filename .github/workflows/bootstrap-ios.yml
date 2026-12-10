@@ -72,6 +72,7 @@ jobs:
             '@capacitor/geolocation':'^7.1.5'
           };
           pkg.devDependencies['@capacitor/cli'] = '^7.4.3';
+          pkg.devDependencies['typescript'] = '^5.9.3';
           fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           fs.writeFileSync('vite.config.ts', `import { defineConfig } from "vite";
           import react from "@vitejs/plugin-react";
