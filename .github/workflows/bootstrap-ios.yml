@@ -1,0 +1,116 @@
+name: Bootstrap standalone iOS app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: macos-14
+    steps:
+      - name: Check out this iOS repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.9
+
+      - name: Copy the current Winter Watch app without changing the website
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/Ryguy490/Winter-Watch.git source
+          cp -R source/artifacts/winter-watch/. .
+          mkdir -p attached_assets
+          if [ -d source/attached_assets ]; then cp -R source/attached_assets/. attached_assets/; fi
+          rm -rf source
+
+      - name: Make the copied app standalone and configure Capacitor
+        shell: bash
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          delete pkg.devDependencies['@workspace/api-client-react'];
+          for (const key of Object.keys(pkg.devDependencies)) {
+            if (key.startsWith('@replit/')) delete pkg.devDependencies[key];
+          }
+          const versions = {
+            '@tailwindcss/vite':'^4.1.14','@tanstack/react-query':'^5.90.21','@types/node':'^25.3.3',
+            '@types/react':'^19.2.0','@types/react-dom':'^19.2.0','@vitejs/plugin-react':'^5.0.4',
+            'class-variance-authority':'^0.7.1','clsx':'^2.1.1','framer-motion':'^12.23.24',
+            'lucide-react':'^0.545.0','react':'19.1.0','react-dom':'19.1.0',
+            'tailwind-merge':'^3.3.1','tailwindcss':'^4.1.14','vite':'^7.3.2',
+            'wouter':'^3.3.5','zod':'^3.25.76'
+          };
+          for (const [key, value] of Object.entries(pkg.devDependencies)) {
+            if (value === 'catalog:') pkg.devDependencies[key] = versions[key];
+          }
+          delete pkg.devDependencies.react;
+          delete pkg.devDependencies['react-dom'];
+          pkg.name = 'winter-watch-ios';
+          pkg.scripts = {
+            dev:'vite --host 0.0.0.0',
+            build:'vite build',
+            preview:'vite preview --host 0.0.0.0',
+            'ios:sync':'pnpm run build && cap sync ios',
+            'ios:open':'cap open ios'
+          };
+          pkg.dependencies = {
+            react:'19.1.0',
+            'react-dom':'19.1.0',
+            '@capacitor/core':'^7.4.3',
+            '@capacitor/ios':'^7.4.3',
+            '@capacitor/geolocation':'^7.1.5'
+          };
+          pkg.devDependencies['@capacitor/cli'] = '^7.4.3';
+          fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
+          fs.writeFileSync('vite.config.ts', `import { defineConfig } from "vite";
+          import react from "@vitejs/plugin-react";
+          import tailwindcss from "@tailwindcss/vite";
+          import path from "path";
+          export default defineConfig({
+            base: "./",
+            plugins: [react(), tailwindcss()],
+            resolve: { alias: { "@": path.resolve(import.meta.dirname, "src"), "@assets": path.resolve(import.meta.dirname, "attached_assets") }, dedupe: ["react", "react-dom"] },
+            build: { outDir: "dist", emptyOutDir: true },
+            server: { host: "0.0.0.0", port: 5173 }
+          });
+          `);
+          fs.writeFileSync('tsconfig.json', JSON.stringify({
+            compilerOptions: { target:'ES2022', module:'ESNext', moduleResolution:'Bundler', strict:true, skipLibCheck:true, esModuleInterop:true, allowImportingTsExtensions:true, resolveJsonModule:true, isolatedModules:true, noEmit:true, jsx:'react-jsx', lib:['ES2022','DOM','DOM.Iterable'], types:['node','vite/client'], baseUrl:'.', paths:{'@/*':['src/*']} },
+            include:['src']
+          }, null, 2) + '\n');
+          fs.writeFileSync('capacitor.config.ts', `import type { CapacitorConfig } from "@capacitor/cli";
+          const config: CapacitorConfig = {
+            appId: "com.winterwatch.app",
+            appName: "Winter Watch",
+            webDir: "dist"
+          };
+          export default config;
+          `);
+          fs.writeFileSync('.gitignore', 'node_modules/\ndist/\n.DS_Store\nios/App/Pods/\nios/App/build/\n');
+          fs.writeFileSync('index.html', fs.readFileSync('index.html','utf8').replace('<title>Winter Watch Kanata</title>','<title>Winter Watch</title>'));
+          NODE
+
+      - name: Install dependencies and generate the native iOS project
+        run: |
+          pnpm install
+          pnpm run build
+          pnpm exec cap add ios
+
+      - name: Commit the standalone app
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Bootstrap standalone Winter Watch iOS app"
+          git push
