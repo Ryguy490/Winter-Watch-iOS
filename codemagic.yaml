@@ -14,8 +14,7 @@ workflows:
       - name: Install JavaScript dependencies
         script: |
           cd "$CM_BUILD_DIR"
-          corepack enable
-          corepack prepare pnpm@10.34.9 --activate
+          npm install --global pnpm@10.34.9
           pnpm install --frozen-lockfile
       - name: Build Winter Watch web app
         script: |
@@ -66,8 +65,7 @@ workflows:
       - name: Install JavaScript dependencies
         script: |
           cd "$CM_BUILD_DIR"
-          corepack enable
-          corepack prepare pnpm@10.34.9 --activate
+          npm install --global pnpm@10.34.9
           pnpm install --frozen-lockfile
       - name: Build Winter Watch web app
         script: |
